@@ -13,12 +13,15 @@ import {Wireframe} from './parts/wireframe.js'
 import {HandleKind, Handle, Side} from './parts/handle.js'
 import {AlignGuidelines} from './parts/align_guidelines.js'
 
-const TMP = {
-	delta: new Matrix(),
-	newLocal: new Matrix()
-}
 
 const isSide = (h: string): h is Side => h.startsWith('m')
+
+/** Total world-space change since pointer down. Rotation is in radians. */
+export type TransformDelta = {
+	matrix: Matrix
+	rotation: number
+	scale: [number, number]
+}
 
 export class Kimura extends Container {
 	#group: Container[] = []
@@ -34,8 +37,10 @@ export class Kimura extends Container {
 	#childStart = new Map<Container, Matrix>()
 	#previousMasks = new Map<Container, Container>()
 	#pivotWorld = new Point()
+	#matrix = new Matrix()
+	#delta?: TransformDelta
 	#angle = 0
-	#startAngle = 0
+	#lastAngle = 0
 	#overlayScale = 1
 
 	#opBounds = new Rectangle()
@@ -51,6 +56,7 @@ export class Kimura extends Container {
 
 	constructor(private opts: {
 		stage: Container<ContainerChild>
+		onTransform?: (delta: TransformDelta) => void
 		centeredScaling?: boolean
 		preserveAspectRatio?: boolean
 	}) {
@@ -139,6 +145,10 @@ export class Kimura extends Container {
 			}
 		}
 
+		if (this.isDragging && this.#group[0] !== items[0]) {
+			this.#delta = undefined
+			this.#endDrag()
+		}
 		this.#group = items
 		if (items.length > 0) {
 			this.#initBounds()
@@ -190,6 +200,7 @@ export class Kimura extends Container {
 	}
 
 	applyWorldDelta(matrix: Matrix) {
+		if (this.#delta && !this.activeHandle) this.#delta.matrix.prepend(matrix)
 		this.#applyWorldDelta(matrix)
 		this.#pivotWorld.copyFrom(matrix.apply(this.#pivotWorld))
 		this.#refresh()
@@ -197,8 +208,12 @@ export class Kimura extends Container {
 
 	#bindEvents() {
 		this.on('pointerdown', this.#onDown)
-		this.on('pointerup', this.#onUp)
-		this.on('pointerupoutside', this.#onUp)
+		this.opts.stage.on('pointerup', this.#onUp)
+		this.opts.stage.on('pointerupoutside', this.#onUp)
+		this.once('destroyed', () => {
+			this.opts.stage.off('pointerup', this.#onUp)
+			this.opts.stage.off('pointerupoutside', this.#onUp)
+		})
 		this.on('globalpointermove', this.#onMove)
 	}
 
@@ -230,49 +245,31 @@ export class Kimura extends Container {
 	#onDown = (e: FederatedPointerEvent) => {
 		if (e.target instanceof Handle) return
 		this.isDragging = true
+		this.#delta = {matrix: new Matrix(), rotation: 0, scale: [1, 1]}
 		this.#childStart.clear()
 		this.lastPointer.copyFrom(e.global)
 		this.cursor = 'grabbing'
 	}
 
-	#onUp = (e?: FederatedPointerEvent) => {
-		if (e?.target instanceof Handle) return
-		this.isDragging = false
-		this.activeHandle = null
-		this.#childStart.clear()
-		this.cursor = 'default'
-		this.guidelines.reset()
+	#onUp = () => {
+		if (this.isDragging && !this.activeHandle) this.#endDrag()
 	}
 
 	#onMove = (e: FederatedPointerEvent) => {
 		if (e.target instanceof Handle) return
 		if (!this.isDragging || this.activeHandle || !this.parent) return
 
-		const from = this.parent.toLocal(this.lastPointer)
-		const to = this.parent.toLocal(e.global)
-		const dx = to.x - from.x
-		const dy = to.y - from.y
-
-		for (const obj of this.#group) {
-			obj.x += dx
-			obj.y += dy
-		}
-
-		this.#pivotWorld.x += dx
-		this.#pivotWorld.y += dy
-
+		const dx = e.global.x - this.lastPointer.x
+		const dy = e.global.y - this.lastPointer.y
+		this.applyWorldDelta(this.#matrix.identity().translate(dx, dy))
 		this.lastPointer.copyFrom(e.global)
-		this.#refresh()
 	}
 
 	#beginHandleDrag(handle: HandleKind, _start: Point) {
 		this.isDragging = true
 		this.activeHandle = handle
 		this.guidelines.reset()
-		this.#childStart.clear()
-
-		for (const c of this.#group)
-			this.#childStart.set(c, c.localTransform.clone())
+		this.#snapshotTransforms()
 
 		this.rotation = this.#angle
 		this.#opBounds.copyFrom(this.#clippedLocal)
@@ -283,6 +280,7 @@ export class Kimura extends Container {
 	}
 
 	#updateDrag(handle: HandleKind, pos: Point) {
+		if (!this.isDragging || this.activeHandle !== handle) return
 		if (isSide(handle)) this.#clipEdge(handle, pos)
 		else this.#scale(handle, pos)
 	}
@@ -305,7 +303,9 @@ export class Kimura extends Container {
 		const sx = proposed.width / this.#opBounds.width
 		const sy = proposed.height / this.#opBounds.height
 
-		this.#applyWorldDelta(this.#deltaScale(pivotWorld, this.#angle, sx, sy))
+		const matrix = this.#deltaScale(pivotWorld, this.#angle, sx, sy)
+		this.#delta = {matrix, rotation: 0, scale: [sx, sy]}
+		this.#applyWorldDelta(matrix)
 
 		this.#unclippedLocal.copyFrom(this.#scaleRectAbout(this.#unclippedAtOp, pivotLocal, sx, sy))
 		this.#setCrop(proposed)
@@ -339,28 +339,44 @@ export class Kimura extends Container {
 	#beginRotateDrag(start: Point) {
 		this.isDragging = true
 		this.activeHandle = 'rot'
+		this.#snapshotTransforms()
+		this.#lastAngle = Math.atan2(start.y - this.#pivotWorld.y, start.x - this.#pivotWorld.x)
+	}
+
+	#snapshotTransforms() {
 		this.#childStart.clear()
-		for (const c of this.#group)
+		for (const c of this.#group) {
+			c.updateLocalTransform()
 			this.#childStart.set(c, c.localTransform.clone())
-		this.#startAngle = Math.atan2(start.y - this.#pivotWorld.y, start.x - this.#pivotWorld.x)
+		}
 	}
 
 	#rotate(global: Point) {
+		if (!this.isDragging || this.activeHandle !== 'rot') return
 		const now = Math.atan2(global.y - this.#pivotWorld.y, global.x - this.#pivotWorld.x)
-		const da = now - this.#startAngle
+		const step = now - this.#lastAngle
+		const da = (this.#delta?.rotation ?? 0) + Math.atan2(Math.sin(step), Math.cos(step))
+		this.#lastAngle = now
 		const live = this.#angle + da
-		this.#applyWorldDelta(this.#deltaRotate(this.#pivotWorld, da))
+		const matrix = this.#deltaRotate(this.#pivotWorld, da)
+		this.#delta = {matrix, rotation: da, scale: [1, 1]}
+		this.#applyWorldDelta(matrix)
 		this.rotation = live
 		this.#refresh(live)
 	}
 
 	#endDrag() {
 		this.isDragging = false
+		this.cursor = 'default'
 		this.#angle = this.rotation
 		this.activeHandle = null
 		this.#childStart.clear()
 		this.guidelines.reset()
 		this.#refresh(this.#angle)
+		const delta = this.#delta
+		this.#delta = undefined
+		if (delta && (delta.rotation || !delta.matrix.equals(Matrix.IDENTITY)))
+			this.opts.onTransform?.({...delta, matrix: delta.matrix.clone()})
 	}
 
 	#computeWorldAABB() {
@@ -475,7 +491,7 @@ export class Kimura extends Container {
 	}
 
 	#deltaScale(pivotWorld: Point, angle: number, sx: number, sy: number) {
-		return TMP.delta.identity()
+		return this.#matrix.identity()
 			.translate(-pivotWorld.x, -pivotWorld.y)
 			.rotate(-angle)
 			.scale(sx, sy)
@@ -484,7 +500,7 @@ export class Kimura extends Container {
 	}
 
 	#deltaRotate(pivotWorld: Point, da: number) {
-		return TMP.delta.identity()
+		return this.#matrix.identity()
 			.translate(-pivotWorld.x, -pivotWorld.y)
 			.rotate(da)
 			.translate(pivotWorld.x, pivotWorld.y)
@@ -492,16 +508,13 @@ export class Kimura extends Container {
 
 	#applyWorldDelta(worldDelta: Matrix) {
 		for (const c of this.#group) {
-			const start = this.activeHandle
-				? (this.#childStart.get(c) ?? c.localTransform.clone())
-				: c.localTransform.clone()
-			const parent = c.parent
-			if (!start || !parent) continue
-			const parentInv = parent.worldTransform.clone().invert()
-			const startWorld = start.clone().append(parent.worldTransform)
-			const newWorld = worldDelta.clone().append(startWorld)
-			const newLocal = parentInv.clone().append(newWorld)
+			if (!c.parent) continue
+			c.updateLocalTransform()
+			const start = this.#childStart.get(c) ?? c.localTransform
+			const parent = c.parent.getGlobalTransform()
+			const newLocal = parent.clone().invert().append(worldDelta).append(parent).append(start)
 			c.setFromMatrix(newLocal)
+			c.updateLocalTransform()
 		}
 	}
 

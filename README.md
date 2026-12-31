@@ -85,3 +85,19 @@ kimura.preserveAspectRatio = true
 <p align="center">
 <img src="https://i.imgur.com/b82qYjF.png" width="100%" />
 </p>
+
+
+### Completed transforms
+
+Use `onTransform` to receive the world-space change after a move, rotation or resize:
+
+```ts
+const kimura = new Kimura({
+    stage,
+    onTransform({matrix, rotation, scale}) {
+        // Rotation is in radians; scale contains the handle-axis factors.
+    },
+})
+```
+
+The matrix includes snapping, rotation and scaling. Crop changes are available through `kimura.crop`.
